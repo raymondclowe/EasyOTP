@@ -14,9 +14,14 @@ except Exception:
 import time
 import threading
 import json
+import shutil
+import sys
 import os
+import http.server
+import secrets
 import traceback
-from typing import List, Optional, Tuple, Dict
+from datetime import datetime
+from typing import Callable, List, Optional, Tuple, Dict
 from pathlib import Path
 
 from easyotp.storage import Storage, OTPItem
@@ -39,6 +44,66 @@ MIN_WINDOW_HEIGHT = 300
 # These are conservative values to ensure window is visible on any monitor configuration
 MAX_SCREEN_WIDTH = 8000
 MAX_SCREEN_HEIGHT = 4000
+
+
+# ---------------------------------------------------------------------------
+# Browser (web view) file handling
+#
+# In the web view the file a user picks stays on the client: FilePickerResultEvent
+# carries no local path, so the file must be uploaded to this process before it
+# can be read. Exports go the other way - save_file gives the browser nothing it
+# can write, so the JSON is served once from a loopback URL and downloaded.
+# ---------------------------------------------------------------------------
+
+def _upload_dir() -> Path:
+    """Server-side directory browser uploads are written to (see main())."""
+    try:
+        return Path.home() / ".easyotp" / "uploads"
+    except Exception:
+        return Path(os.environ.get("TMPDIR", "/tmp")) / "easyotp_uploads"
+
+
+class _ExportRequestHandler(http.server.BaseHTTPRequestHandler):
+    """Serves one prepared export per single-use token, then forgets it."""
+
+    # One response per connection, so the request thread ends as soon as the
+    # browser has the file instead of waiting for keep-alive to time out.
+    protocol_version = "HTTP/1.0"
+
+    def do_GET(self):
+        token = self.path.lstrip("/").split("/", 1)[0]
+        entry = self.server.exports.pop(token, None)  # type: ignore[attr-defined]
+        if not entry:
+            self.send_error(404, "Export link expired")
+            return
+        filename, payload, _created = entry
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, format, *args):
+        """Keep the console quiet; the UI already reports export failures."""
+
+
+_export_server: Optional[http.server.ThreadingHTTPServer] = None
+_export_server_lock = threading.Lock()
+
+
+def _get_export_server() -> http.server.ThreadingHTTPServer:
+    """Start, once per process, the loopback server that hands exports to browsers."""
+    global _export_server
+    with _export_server_lock:
+        if _export_server is None:
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ExportRequestHandler)
+            server.exports = {}  # type: ignore[attr-defined]
+            server.daemon_threads = True
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            _export_server = server
+    return _export_server
 
 
 def _safe_strip(value: str) -> str:
@@ -253,13 +318,85 @@ class OTPListItem(ft.Container):
             self.page.update()
 
 
+class _SessionUpdater:
+    """Refreshes codes and the countdown for every live session in this process.
+
+    Flet 0.18 gives the Python side no notice when a browser tab goes away: no
+    close event arrives, on_disconnect is never raised, and page.update() keeps
+    succeeding for a session whose client is gone. A thread per session would
+    therefore pile up for as long as the web server runs, so one shared thread
+    does the work for every session and sessions leave the list only when Flet
+    does report a close (desktop windows) or the session expires.
+    """
+
+    def __init__(self):
+        self._apps: List["EasyOTPApp"] = []
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._last_period = -1
+
+    def register(self, app: "EasyOTPApp"):
+        """Start updating this session (idempotent)."""
+        with self._lock:
+            if app not in self._apps:
+                self._apps.append(app)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+    def unregister(self, app: "EasyOTPApp"):
+        """Stop updating this session."""
+        with self._lock:
+            try:
+                self._apps.remove(app)
+            except ValueError:
+                pass
+
+    def _run(self):
+        while True:
+            with self._lock:
+                apps = list(self._apps)
+
+            period = int(time.time()) // 30
+            new_period = period != self._last_period
+            self._last_period = period
+
+            for app in apps:
+                expires_at = getattr(app.page, "expires_at", None)
+                if expires_at is not None and expires_at < datetime.utcnow():
+                    self.unregister(app)
+                    continue
+                try:
+                    if new_period:
+                        for list_item in app.list_items:
+                            try:
+                                list_item.update_code()
+                            except Exception:
+                                pass  # Skip items that fail to update
+
+                    remaining = OTPGenerator.get_remaining_seconds()
+                    app.global_timer_text.value = f"{remaining}s"
+                    if app.global_timer_text.page:
+                        app.global_timer_text.update()
+                except Exception:
+                    pass  # Keep updating the other sessions
+
+            time.sleep(1)
+
+
+_UPDATER = _SessionUpdater()
+
+
 class EasyOTPApp:
     """Main EasyOTP application."""
     
     def __init__(self, page: ft.Page):
         self.page = page
         self.page.title = "EasyOTP"
-        
+
+        # Browser uploads in flight, keyed by uploaded file name -> callback.
+        self._uploads_in_flight: Dict[str, Callable[[str], None]] = {}
+
         # Desktop-only window configuration. flet 0.18 (desktop pin) exposes
         # page.window_* directly; from 0.23 on those moved onto page.window,
         # which does not exist on Android. Only run the legacy path when the
@@ -306,7 +443,14 @@ class EasyOTPApp:
         self._setup_ui()
         self._load_items()
         self._start_timer_thread()
-        
+
+        # Leave the shared updater when Flet reports this page closed (closing a
+        # desktop window does; Flet 0.18 never reports a browser tab going away).
+        try:
+            self.page.on_close = self._on_page_close
+        except Exception:
+            pass
+
         # Set up keyboard handler (not available on every platform page)
         try:
             self.page.on_keyboard_event = self._on_keyboard
@@ -566,7 +710,10 @@ class EasyOTPApp:
         secret_field = ft.TextField(label="Secret Key")
         issuer_field = ft.TextField(label="Issuer (optional)")
         
-        qr_file_picker = ft.FilePicker(on_result=lambda e: self._handle_qr_file(e, name_field, secret_field, issuer_field))
+        qr_file_picker = ft.FilePicker()
+        qr_file_picker.on_result = lambda event: self._handle_qr_file(
+            event, qr_file_picker, name_field, secret_field, issuer_field
+        )
         self.page.overlay.append(qr_file_picker)
         
         def add_item(e):
@@ -617,22 +764,35 @@ class EasyOTPApp:
         dialog.open = True
         self.page.update()
     
-    def _handle_qr_file(self, e: ft.FilePickerResultEvent, name_field, secret_field, issuer_field):
-        """Handle QR code file selection."""
-        if e.files:
-            filepath = e.files[0].path
-            uri = QRScanner.scan_from_file(filepath)
-            if uri:
-                parsed = OTPGenerator.parse_otpauth_uri(uri)
-                if parsed:
-                    name_field.value = parsed["name"]
-                    secret_field.value = parsed["secret"]
-                    issuer_field.value = parsed["issuer"]
-                    self.page.update()
-                else:
-                    self._show_error("Could not parse QR code")
+    def _handle_qr_file(self, e: ft.FilePickerResultEvent, picker: ft.FilePicker = None,
+                        name_field=None, secret_field=None, issuer_field=None):
+        """Handle QR code file selection (browser sessions upload the image first)."""
+        if not e.files:
+            return
+        picked = e.files[0]
+        if self._is_web() and picker is not None:
+            self._upload_picked_file(
+                picker,
+                picked,
+                lambda path: self._apply_qr_path(path, name_field, secret_field, issuer_field),
+            )
+        else:
+            self._apply_qr_path(picked.path, name_field, secret_field, issuer_field)
+
+    def _apply_qr_path(self, filepath: str, name_field, secret_field, issuer_field):
+        """Read a QR code from an image and fill the add-item fields."""
+        uri = QRScanner.scan_from_file(filepath)
+        if uri:
+            parsed = OTPGenerator.parse_otpauth_uri(uri)
+            if parsed:
+                name_field.value = parsed["name"]
+                secret_field.value = parsed["secret"]
+                issuer_field.value = parsed["issuer"]
+                self.page.update()
             else:
-                self._show_error("No OTP QR code found in image")
+                self._show_error("Could not parse QR code")
+        else:
+            self._show_error("No OTP QR code found in image")
     
     def _edit_item(self, item: OTPItem, field: str = "all"):
         """Show dialog to edit an item. Field can be 'all', 'name', 'issuer', or 'secret'."""
@@ -853,8 +1013,47 @@ class EasyOTPApp:
         dialog.open = True
         self.page.update()
     
+    def _is_web(self) -> bool:
+        """True when this page is served to a browser instead of a desktop window."""
+        return bool(getattr(self.page, "web", False))
+
+    def _upload_picked_file(self, picker: ft.FilePicker, picked, on_ready: Callable[[str], None]):
+        """Upload a browser-picked file to this process, then call on_ready(path).
+
+        Browser sessions have no local path on the picked file, so the bytes must
+        travel to the server before they can be read. The upload is asynchronous;
+        on_upload reports progress and the callback runs only when it completes.
+        """
+        name = os.path.basename(picked.name or "upload.bin")
+        target = _upload_dir() / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self._uploads_in_flight[name] = on_ready
+
+        def handle_upload(event: ft.FilePickerUploadEvent):
+            if event.file_name != name:
+                return
+            if event.error:
+                self._uploads_in_flight.pop(name, None)
+                self._show_error(f"Upload failed: {event.error}")
+                return
+            if event.progress is not None and event.progress >= 1.0:
+                ready = self._uploads_in_flight.pop(name, None)
+                if ready:
+                    ready(str(target))
+
+        picker.on_upload = handle_upload
+        picker.upload([
+            ft.FilePickerUploadFile(
+                name,
+                upload_url=self.page.get_upload_url(name, 600),
+            )
+        ])
+
     def _export_items(self, e):
         """Export items to JSON file."""
+        if self._is_web():
+            self._export_via_browser()
+            return
         file_picker = ft.FilePicker(on_result=self._handle_export_file)
         self.page.overlay.append(file_picker)
         self.page.update()
@@ -863,6 +1062,44 @@ class EasyOTPApp:
             file_name="otp_export.json",
             allowed_extensions=["json"]
         )
+
+    def _export_via_browser(self, file_name: str = "otp_export.json"):
+        """Hand the export to the browser as a download.
+
+        A browser session cannot write to a server-side path, so the JSON is
+        staged and served once from a loopback-only URL that the browser saves.
+        """
+        try:
+            staging = _upload_dir() / file_name
+            staging.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self.storage.export_to_json(str(staging))
+                payload = staging.read_bytes()
+            finally:
+                try:
+                    staging.unlink()
+                except OSError:
+                    pass
+
+            server = _get_export_server()
+            now = time.time()
+            # Drop anything the browser never came back for; no timer thread needed.
+            for stale in [t for t, (_, _, created) in server.exports.items()  # type: ignore[attr-defined]
+                          if now - created > 120]:
+                server.exports.pop(stale, None)  # type: ignore[attr-defined]
+            token = secrets.token_urlsafe(18)
+            server.exports[token] = (file_name, payload, now)  # type: ignore[attr-defined]
+            port = server.server_address[1]
+            self.page.launch_url(f"http://127.0.0.1:{port}/{token}/{file_name}")
+
+            self.page.snack_bar = ft.SnackBar(
+                content=ft.Text("Export ready - check your downloads."),
+                duration=3000
+            )
+            self.page.snack_bar.open = True
+            self.page.update()
+        except Exception as ex:
+            self._show_error(f"Export failed: {ex}")
     
     def _handle_export_file(self, e: ft.FilePickerResultEvent):
         """Handle export file selection."""
@@ -880,7 +1117,8 @@ class EasyOTPApp:
     
     def _import_items(self, e):
         """Import items from JSON file."""
-        file_picker = ft.FilePicker(on_result=self._handle_import_file)
+        file_picker = ft.FilePicker()
+        file_picker.on_result = lambda event: self._handle_import_file(event, file_picker)
         self.page.overlay.append(file_picker)
         self.page.update()
         file_picker.pick_files(
@@ -905,35 +1143,45 @@ class EasyOTPApp:
         # Both are different and non-empty, concatenate
         return f"{field1} / {field2}"
     
-    def _handle_import_file(self, e: ft.FilePickerResultEvent):
+    def _handle_import_file(self, e: ft.FilePickerResultEvent, picker: Optional[ft.FilePicker] = None):
         """Handle import file selection."""
-        if e.files:
-            try:
-                items_to_add, conflicts = self.storage.import_from_json(e.files[0].path)
-                
-                # If there are conflicts, show resolution dialog
-                if conflicts:
-                    self._show_conflict_resolution_dialog(items_to_add, conflicts)
+        if not e.files:
+            return
+        picked = e.files[0]
+        if self._is_web() and picker is not None:
+            # Browser sessions hand over the file itself, not a readable path.
+            self._upload_picked_file(picker, picked, self._import_from_path)
+        else:
+            self._import_from_path(picked.path)
+
+    def _import_from_path(self, path: str):
+        """Import OTP items from a JSON file on this machine."""
+        try:
+            items_to_add, conflicts = self.storage.import_from_json(path)
+            
+            # If there are conflicts, show resolution dialog
+            if conflicts:
+                self._show_conflict_resolution_dialog(items_to_add, conflicts)
+            else:
+                # No conflicts, just add items
+                if items_to_add:
+                    self.storage.add_items(items_to_add)
+                    self._load_items()
+                    self.page.snack_bar = ft.SnackBar(
+                        content=ft.Text(f"Imported {len(items_to_add)} item(s) successfully!"),
+                        duration=2000
+                    )
+                    self.page.snack_bar.open = True
+                    self.page.update()
                 else:
-                    # No conflicts, just add items
-                    if items_to_add:
-                        self.storage.add_items(items_to_add)
-                        self._load_items()
-                        self.page.snack_bar = ft.SnackBar(
-                            content=ft.Text(f"Imported {len(items_to_add)} item(s) successfully!"),
-                            duration=2000
-                        )
-                        self.page.snack_bar.open = True
-                        self.page.update()
-                    else:
-                        self.page.snack_bar = ft.SnackBar(
-                            content=ft.Text("No new items to import (all duplicates skipped)."),
-                            duration=2000
-                        )
-                        self.page.snack_bar.open = True
-                        self.page.update()
-            except Exception as ex:
-                self._show_error(f"Import failed: {ex}")
+                    self.page.snack_bar = ft.SnackBar(
+                        content=ft.Text("No new items to import (all duplicates skipped)."),
+                        duration=2000
+                    )
+                    self.page.snack_bar.open = True
+                    self.page.update()
+        except Exception as ex:
+            self._show_error(f"Import failed: {ex}")
     
     def _show_conflict_resolution_dialog(self, items_to_add: List[OTPItem], conflicts: List[Tuple[OTPItem, OTPItem]]):
         """Show dialog for resolving import conflicts."""
@@ -1084,36 +1332,13 @@ class EasyOTPApp:
         self.page.snack_bar.open = True
         self.page.update()
 
+    def _on_page_close(self, e=None):
+        """Stop updating this page once Flet reports it closed."""
+        _UPDATER.unregister(self)
+
     def _start_timer_thread(self):
-        """Start a background thread to update codes and global timer."""
-        def update_codes():
-            last_period = -1
-            while True:
-                try:
-                    # Get current 30-second period
-                    current_period = int(time.time()) // 30
-                    
-                    # Only update codes when we enter a new 30-second period
-                    if current_period != last_period:
-                        last_period = current_period
-                        for list_item in self.list_items:
-                            try:
-                                list_item.update_code()
-                            except Exception:
-                                pass  # Skip items that fail to update
-                    
-                    # Update global timer display every second
-                    remaining = OTPGenerator.get_remaining_seconds()
-                    self.global_timer_text.value = f"{remaining}s"
-                    if self.global_timer_text.page:
-                        self.global_timer_text.update()
-                except Exception:
-                    pass  # Continue the timer thread even if an update fails
-                
-                time.sleep(1)
-        
-        thread = threading.Thread(target=update_codes, daemon=True)
-        thread.start()
+        """Join the process-wide updater that refreshes codes and the timer."""
+        _UPDATER.register(self)
 
 
 def _start_app(page):
@@ -1143,9 +1368,45 @@ def _start_app(page):
             pass
 
 
+def _check_desktop_dependencies():
+    """Warn about what flet's desktop client needs on Linux, before a silent failure."""
+    if not sys.platform.startswith("linux"):
+        return
+    if not os.environ.get("XDG_CURRENT_DESKTOP"):
+        print(
+            "Warning: XDG_CURRENT_DESKTOP is not set, so flet treats this as a server "
+            "and will not open a window. Launch from a desktop session, or set it.",
+            flush=True,
+        )
+    if shutil.which("zenity") is None:
+        print(
+            "Warning: zenity not found - the Import, Scan QR Code and Export file "
+            "dialogs will not open. Install it with: sudo apt install zenity",
+            flush=True,
+        )
+
+
 def main():
     """Main entry point."""
-    ft.app(target=_start_app)
+    linux_web_view = (
+        sys.platform.startswith("linux")
+        and os.environ.get("EASYOTP_LINUX_VIEW", "web").strip().lower() == "web"
+    )
+    if linux_web_view:
+        # Browser-served files are read from the upload directory, and the
+        # signed upload URL needs a secret key before ft.app starts the server.
+        os.environ.setdefault("FLET_SECRET_KEY", secrets.token_hex(32))
+        upload_dir = _upload_dir()
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        ft.app(
+            target=_start_app,
+            view=ft.AppView.WEB_BROWSER,
+            host="127.0.0.1",
+            upload_dir=str(upload_dir),
+        )
+    else:
+        _check_desktop_dependencies()
+        ft.app(target=_start_app)
 
 
 if __name__ == "__main__":

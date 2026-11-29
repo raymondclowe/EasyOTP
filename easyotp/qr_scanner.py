@@ -1,9 +1,25 @@
 """QR code scanning module."""
 from typing import Optional
 
-PYZBAR_AVAILABLE = None  # Will be set on first use
-
 import io
+
+
+def _probe_pyzbar() -> bool:
+    """Check at import time whether pyzbar and its native library can be loaded.
+
+    The UI enables or disables QR scanning from this value, so it has to be
+    resolved before the first scan rather than lazily on first use.
+    """
+    try:
+        from PIL import Image  # noqa: F401
+        from pyzbar.pyzbar import decode  # noqa: F401
+        return True
+    except (ImportError, OSError) as e:
+        print(f"Warning: pyzbar or dependency not available ({e}). QR code scanning will be disabled.")
+        return False
+
+
+PYZBAR_AVAILABLE = _probe_pyzbar()
 
 
 class QRScanner:
