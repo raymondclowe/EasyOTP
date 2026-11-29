@@ -55,6 +55,8 @@ uv run easyotp
   ```
 - On Linux with `flet==0.18.0`, EasyOTP runs in browser view by default and opens a local URL automatically.
 - To force the old desktop mode on Linux, set `EASYOTP_LINUX_VIEW=desktop` before launch.
+- Import, QR-image scanning and export all work in browser view: picked files are uploaded to the
+  running app (landing in `~/.easyotp/uploads`) and exports are handed to the browser as a download.
 
 ### Using pip
 
