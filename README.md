@@ -49,12 +49,16 @@ uv run easyotp
 
 ### Linux source install notes
 
-- Install system dependency for QR scanning:
+- Install system dependencies for QR scanning and desktop file dialogs:
   ```bash
-  sudo apt install libzbar0
+  sudo apt install libzbar0 zenity
   ```
+  `zenity` is what the Flutter desktop client uses for `pick_files` / `save_file` on Linux; without it
+  Import, Scan QR Code and Export open no dialog and do nothing at all.
 - On Linux with `flet==0.18.0`, EasyOTP runs in browser view by default and opens a local URL automatically.
-- To force the old desktop mode on Linux, set `EASYOTP_LINUX_VIEW=desktop` before launch.
+- To force the old desktop mode on Linux, set `EASYOTP_LINUX_VIEW=desktop` before launch. Desktop
+  mode additionally needs a desktop session (`XDG_CURRENT_DESKTOP` set) — flet treats Linux without
+  it as a server and never opens a window.
 - Import, QR-image scanning and export all work in browser view: picked files are uploaded to the
   running app (landing in `~/.easyotp/uploads`) and exports are handed to the browser as a download.
 

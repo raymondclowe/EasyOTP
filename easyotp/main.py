@@ -14,6 +14,7 @@ except Exception:
 import time
 import threading
 import json
+import shutil
 import sys
 import os
 import http.server
@@ -1367,6 +1368,24 @@ def _start_app(page):
             pass
 
 
+def _check_desktop_dependencies():
+    """Warn about what flet's desktop client needs on Linux, before a silent failure."""
+    if not sys.platform.startswith("linux"):
+        return
+    if not os.environ.get("XDG_CURRENT_DESKTOP"):
+        print(
+            "Warning: XDG_CURRENT_DESKTOP is not set, so flet treats this as a server "
+            "and will not open a window. Launch from a desktop session, or set it.",
+            flush=True,
+        )
+    if shutil.which("zenity") is None:
+        print(
+            "Warning: zenity not found - the Import, Scan QR Code and Export file "
+            "dialogs will not open. Install it with: sudo apt install zenity",
+            flush=True,
+        )
+
+
 def main():
     """Main entry point."""
     linux_web_view = (
@@ -1386,6 +1405,7 @@ def main():
             upload_dir=str(upload_dir),
         )
     else:
+        _check_desktop_dependencies()
         ft.app(target=_start_app)
 
 
